@@ -1,7 +1,7 @@
-From 6c1fd55f2eae96f607ac73fbce256ce6d6eb6687 Mon Sep 17 00:00:00 2001
+From 6bbfac50ba0108941cd60a27b030bae4672f8b18 Mon Sep 17 00:00:00 2001
 From: Claude Fable 5 <noreply@anthropic.com>
 Date: Sun, 19 Jul 2026 14:53:47 -0400
-Subject: [PATCH 03/10] save playlists atomically via a temporary file
+Subject: [PATCH 04/11] save playlists atomically via a temporary file
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
@@ -20,7 +20,7 @@ rejected — saving playlist X writes X.tmp, which would clobber the
 file of a playlist literally named X.tmp.
 
 diff --git a/cmus.c b/cmus.c
-index 14213c1d..c3eec515 100644
+index 14213c1..c3eec51 100644
 --- a/cmus.c
 +++ b/cmus.c
 @@ -31,6 +31,7 @@
@@ -79,7 +79,7 @@ index 14213c1d..c3eec515 100644
  }
  
 diff --git a/pl.c b/pl.c
-index 8ef52ccf..d7cab93e 100644
+index 8ef52cc..d7cab93 100644
 --- a/pl.c
 +++ b/pl.c
 @@ -27,6 +27,7 @@

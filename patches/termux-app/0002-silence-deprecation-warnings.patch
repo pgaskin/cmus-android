@@ -1,4 +1,4 @@
-From 2809f51df27598ef4c532e98e23f4b3c49755267 Mon Sep 17 00:00:00 2001
+From 664f9d5ba43d60780fcf00d17e8797c5eb06b93c Mon Sep 17 00:00:00 2001
 From: Patrick Gaskin <patrick@pgaskin.net>
 Date: Tue, 21 Jul 2026 03:22:24 -0400
 Subject: [PATCH 2/2] silence deprecation warnings

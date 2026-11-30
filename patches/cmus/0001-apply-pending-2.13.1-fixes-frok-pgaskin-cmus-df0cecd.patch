@@ -1,0 +1,2216 @@
+From 5192b97f2e13b4c4cb8a21a88ade88ea68e767d1 Mon Sep 17 00:00:00 2001
+From: Patrick Gaskin <patrick@pgaskin.net>
+Date: Mon, 30 Nov 2026 05:33:28 -0500
+Subject: [PATCH 01/11] apply pending 2.13.1 fixes frok
+ pgaskin/cmus@df0cecd928207506b3674a44ff757ff0c00e6d6f
+
+https://github.com/pgaskin/cmus/compare/5abce7d969f4fbd64056c54372d48e9391e10294...df0cecd928207506b3674a44ff757ff0c00e6d6f
+
+diff --git a/ape.c b/ape.c
+index 1f620c1..b0874f7 100644
+--- a/ape.c
++++ b/ape.c
+@@ -38,11 +38,11 @@ static const char preamble[PREAMBLE_SIZE] = { 'A', 'P', 'E', 'T', 'A', 'G', 'E',
+ #define HEADER_SIZE (32)
+ 
+ /* returns position of APE header or -1 if not found */
+-static int find_ape_tag_slow(int fd)
++static off_t find_ape_tag_slow(int fd)
+ {
+ 	char buf[4096];
+ 	int match = 0;
+-	int pos = 0;
++	off_t pos = 0;
+ 
+ 	/* seek to start of file */
+ 	if (lseek(fd, pos, SEEK_SET) == -1)
+@@ -61,7 +61,8 @@ static int find_ape_tag_slow(int fd)
+ 
+ 		for (i = 0; i < got; i++) {
+ 			if (buf[i] != preamble[match]) {
+-				match = 0;
++				/* the preamble only starts with one 'A' */
++				match = buf[i] == preamble[0];
+ 				continue;
+ 			}
+ 
+@@ -101,7 +102,7 @@ static int read_header(int fd, struct ape_header *h)
+  */
+ static int find_ape_tag(int fd, struct ape_header *h, int slow)
+ {
+-	int pos;
++	off_t pos;
+ 
+ 	if (lseek(fd, -HEADER_SIZE, SEEK_END) == -1)
+ 		return 0;
+@@ -136,43 +137,35 @@ static int find_ape_tag(int fd, struct ape_header *h, int slow)
+  *
+  * Also support "discnumber" (vorbis) and "disc" (non-standard)
+  */
+-static int ape_parse_one(const char *buf, int size, char **keyp, char **valp)
++static int ape_parse_one(const char *buf, size_t size, char **keyp, char **valp)
+ {
+-	int pos = 0;
+-
+-	while (size - pos > 8) {
+-		uint32_t val_len, flags;
+-		char *key, *val;
+-		int64_t max_key_len, key_len;
+-
+-		val_len = read_le32(buf + pos); pos += 4;
+-		flags = read_le32(buf + pos); pos += 4;
+-
+-		max_key_len = size - pos - (int64_t)val_len - 1;
+-		if (max_key_len < 0) {
++	struct byte_reader r = { buf, size };
++	uint32_t val_len, flags;
++	const char *key_p, *val_p, *nul;
++	char *key, *val;
++
++	while (br_le32(&r, &val_len) && br_le32(&r, &flags)) {
++		nul = memchr(r.p, 0, r.len);
++		if (!nul) {
+ 			/* corrupt */
+ 			break;
+ 		}
+-
+-		for (key_len = 0; key_len < max_key_len && buf[pos + key_len]; key_len++)
+-			; /* nothing */
+-		if (buf[pos + key_len]) {
++		key_p = br_take(&r, nul - r.p + 1);
++		val_p = br_take(&r, val_len);
++		if (!val_p) {
+ 			/* corrupt */
+ 			break;
+ 		}
+ 
+ 		if (!AF_IS_UTF8(flags)) {
+ 			/* ignore binary data */
+-			pos += key_len + 1 + val_len;
+ 			continue;
+ 		}
+ 
+-		key = xstrdup(buf + pos);
+-		pos += key_len + 1;
++		key = xstrdup(key_p);
+ 
+ 		/* should not be NUL-terminated */
+-		val = xstrndup(buf + pos, val_len);
+-		pos += val_len;
++		val = xstrndup(val_p, val_len);
+ 
+ 		/* could be moved to comment.c but I don't think anyone else would use it */
+ 		if (!strcasecmp(key, "record date") || !strcasecmp(key, "year")) {
+@@ -200,7 +193,7 @@ static int ape_parse_one(const char *buf, int size, char **keyp, char **valp)
+ 
+ 		*keyp = key;
+ 		*valp = val;
+-		return pos;
++		return r.p - buf;
+ 	}
+ 	return -1;
+ }
+@@ -218,16 +211,16 @@ int ape_read_tags(struct apetag *ape, int fd, int slow)
+ 	if (!find_ape_tag(fd, h, slow))
+ 		goto fail;
+ 
++	/* ignore insane tags */
++	if (h->size > 1024 * 1024)
++		goto fail;
++
+ 	if (AF_IS_FOOTER(h->flags)) {
+ 		/* seek back right after the header */
+-		if (lseek(fd, -((int)h->size), SEEK_CUR) == -1)
++		if (lseek(fd, -(off_t)h->size, SEEK_CUR) == -1)
+ 			goto fail;
+ 	}
+ 
+-	/* ignore insane tags */
+-	if (h->size > 1024 * 1024)
+-		goto fail;
+-
+ 	ape->buf = xnew(char, h->size);
+ 	if (read_all(fd, ape->buf, h->size) != h->size)
+ 		goto fail;
+diff --git a/cache.c b/cache.c
+index e76cfc4..2593b24 100644
+--- a/cache.c
++++ b/cache.c
+@@ -115,7 +115,8 @@ static int valid_cache_entry(const struct cache_entry *e, unsigned int avail)
+ 		if (!e->strings[i])
+ 			count++;
+ 	}
+-	if (count % 2 == 0)
++	/* filename, codec, codec_profile and key/value pairs */
++	if (count < 3 || count % 2 == 0)
+ 		return 0;
+ 	if (e->strings[str_size - 1])
+ 		return 0;
+diff --git a/configure b/configure
+index c744cb3..1b52416 100755
+--- a/configure
++++ b/configure
+@@ -44,8 +44,7 @@ check_cflags()
+ {
+ 	check_cc_flag -pipe -Wall -Wshadow -Wcast-align -Wpointer-arith \
+ 		-Wwrite-strings -Wundef -Wmissing-prototypes -Wredundant-decls \
+-		-Wextra -Wno-sign-compare -Wformat-security \
+-		-D_DEFAULT_SOURCE -D_XOPEN_SOURCE=600
++		-Wextra -Wno-sign-compare -Wformat-security
+ 
+ 	for i in -Wold-style-definition \
+ 		-Wno-pointer-sign \
+@@ -74,9 +73,38 @@ check_coreaudio()
+ 	return 1
+ }
+ 
++xopen_code="
++#include <wchar.h>
++
++int main(int argc, char *argv[])
++{
++	return wcwidth('a');
++}
++"
++
++# glibc only declares wcwidth with _XOPEN_SOURCE, but defining it on macOS/BSD
++# hides non-standard extensions (e.g., strndup, SIGWINCH), so only add it if
++# needed
++check_xopen()
++{
++	msg_checking "whether _XOPEN_SOURCE is needed for wcwidth"
++	if try_compile "$xopen_code" -Werror-implicit-function-declaration
++	then
++		msg_result no
++		return 0
++	fi
++	if try_compile "$xopen_code" -Werror-implicit-function-declaration -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700
++	then
++		msg_result yes
++		XOPEN_CFLAGS="-D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700"
++		EXTRA_CFLAGS="$EXTRA_CFLAGS $XOPEN_CFLAGS"
++		return 0
++	fi
++	msg_result "no (wcwidth not found)"
++	return 0
++}
++
+ wcwidth_code="
+-#define _DEFAULT_SOURCE
+-#define _XOPEN_SOURCE 600
+ #include <wchar.h>
+ 
+ /* wchar_t must be 4 bytes to support full unicode */
+@@ -92,7 +120,7 @@ int main(int argc, char *argv[])
+ check_wcwidth()
+ {
+ 	msg_checking "for uchar compatible wcwidth"
+-	if try_compile "$wcwidth_code"
++	if try_compile "$wcwidth_code" -Werror-implicit-function-declaration $XOPEN_CFLAGS
+ 	then
+ 		msg_result yes
+ 		HAVE_WCWIDTH=1
+@@ -531,13 +559,11 @@ check_string_function()
+ {
+ 	msg_checking "for function $1"
+ 	string_function_code="
+-#define _DEFAULT_SOURCE
+-#define _XOPEN_SOURCE 600
+ #include <string.h>
+ int (*ptr)() = (int (*)()) &$1;
+ int main() { return 0; }
+ "
+-	if try_compile_link "$string_function_code"
++	if try_compile_link "$string_function_code" -Werror-implicit-function-declaration $XOPEN_CFLAGS
+ 	then
+ 		msg_result yes
+ 		return 0
+@@ -558,6 +584,7 @@ USE_FALLBACK_IP=n
+ HAVE_BYTESWAP_H=n
+ HAVE_STRDUP=n
+ HAVE_STRNDUP=n
++XOPEN_CFLAGS=
+ HAVE_SAMPLERATE=n
+ # unset CONFIG_* variables: if check succeeds 'y', otherwise 'n'
+ 
+@@ -634,6 +661,7 @@ check check_cc
+ check check_host_cc
+ check check_c11
+ check check_cflags
++check check_xopen
+ check check_cc_depgen
+ check check_endianness
+ check check_compat
+diff --git a/cue.c b/cue.c
+index 3da4aa6..039395a 100644
+--- a/cue.c
++++ b/cue.c
+@@ -153,7 +153,7 @@ static uint32_t cue_parse_int(struct cue_parser *p, const char *start, size_t le
+ {
+ 	uint32_t val = 0;
+ 	for (size_t i = 0; i < len; i++) {
+-		if (!isdigit(start[i])) {
++		if (!isdigit((unsigned char)start[i]) || val >= 100000000) {
+ 			cue_set_err(p);
+ 			return 0;
+ 		}
+@@ -252,7 +252,8 @@ static uint32_t cue_parse_time(struct cue_parser *p, const char *start, size_t l
+ 			}
+ 			break;
+ 		}
+-		if (!isdigit(start[i])) {
++		/* at most 5 digits each to keep the result within int32_t */
++		if (!isdigit((unsigned char)start[i]) || *val >= 10000) {
+ 			cue_set_err(p);
+ 			return 0;
+ 		}
+diff --git a/expr.c b/expr.c
+index 99a41b5..b3d957c 100644
+--- a/expr.c
++++ b/expr.c
+@@ -27,6 +27,7 @@
+ #include "list.h"
+ #include "ui_curses.h" /* using_utf8, charset */
+ #include "convert.h"
++#include "gbuf.h"
+ 
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -138,7 +139,7 @@ static struct token *get_int_or_key(const char *str, int *idxp)
+ 	while (str[e]) {
+ 		int i, c = str[e];
+ 
+-		if (isspace(c))
++		if (isspace((unsigned char)c))
+ 			goto out;
+ 		for (i = 0; i < NR_SPECIALS; i++) {
+ 			if (c == specials[i])
+@@ -146,7 +147,7 @@ static struct token *get_int_or_key(const char *str, int *idxp)
+ 		}
+ 		if (c < '0' || c > '9') {
+ 			digits_only = 0;
+-			if (!isalpha(c) && c != '_' && c != '-') {
++			if (!isalpha((unsigned char)c) && c != '_' && c != '-') {
+ 				set_error("unexpected '%c'", c);
+ 				return NULL;
+ 			}
+@@ -210,7 +211,7 @@ static int tokenize(struct list_head *head, const char *str)
+ 	int idx = 0;
+ 
+ 	while (1) {
+-		while (isspace(str[idx]))
++		while (isspace((unsigned char)str[idx]))
+ 			++idx;
+ 		if (str[idx] == 0)
+ 			break;
+@@ -516,13 +517,9 @@ static char *expand_short_expr(const char *expr_short)
+ 	};
+ 
+ 	size_t len_expr_short = strlen(expr_short);
+-	/* worst case blowup of expr_short is 31/5 (e.g. ~n1-2), so take x7:
+-	 * strlen("~n1-2") == 5
+-	 * strlen("(tracknumber>=1&tracknumber<=2)") == 31
+-	 */
+-	char *out = xnew(char, len_expr_short * 7);
++	GBUF(out);
+ 	char *num = NULL;
+-	size_t i, i_num = 0, k = 0;
++	size_t i, i_num = 0;
+ 	const char *key = NULL;
+ 	int level = 0;
+ 	enum expr_type etype;
+@@ -553,12 +550,12 @@ static char *expand_short_expr(const char *expr_short)
+ 			/* Fall through */
+ 			case '!':
+ 			case '|':
+-				out[k++] = c;
++				gbuf_add_ch(&out, c);
+ 				stack4_push(&state_stack, ST_SKIP_SPACE);
+ 				break;
+ 			case ')':
+ 				level--;
+-				out[k++] = c;
++				gbuf_add_ch(&out, c);
+ 				stack4_push(&state_stack, ST_EXPECT_OP);
+ 				stack4_push(&state_stack, ST_SKIP_SPACE);
+ 				break;
+@@ -567,7 +564,6 @@ static char *expand_short_expr(const char *expr_short)
+ 					set_error("')' expected");
+ 					goto error_exit;
+ 				}
+-				out[k++] = c;
+ 				break;
+ 			default:
+ 				set_error("unexpected '%c'", c);
+@@ -584,29 +580,28 @@ static char *expand_short_expr(const char *expr_short)
+ 			etype = lookup_key_type(key);
+ 			if (etype == EXPR_INT) {
+ 				stack4_push(&state_stack, ST_EXPECT_INT);
+-				out[k++] = '(';
++				gbuf_add_ch(&out, '(');
+ 			} else if (etype == EXPR_STR) {
+ 				stack4_push(&state_stack, ST_EXPECT_STR);
+ 			} else if (etype != EXPR_BOOL) {
+ 				BUG("wrong etype: %d\n", etype);
+ 			}
+-			strcpy(out+k, key);
+-			k += strlen(key);
++			gbuf_add_str(&out, key);
+ 			stack4_push(&state_stack, ST_SKIP_SPACE);
+ 			break;
+ 		case ST_EXPECT_OP:
+ 			if (c == '~' || c == '(' || c == '!')
+-				out[k++] = '&';
++				gbuf_add_ch(&out, '&');
+ 			i--;
+ 			stack4_replace_top(&state_stack, ST_SKIP_SPACE);
+ 			break;
+ 		case ST_EXPECT_INT:
+ 			if (c == '<' || c == '>') {
+-				out[k++] = c;
++				gbuf_add_ch(&out, c);
+ 				stack4_replace_top(&state_stack, ST_IN_INT);
+ 			} else if (c == '-') {
+-				out[k++] = '<';
+-				out[k++] = '=';
++				gbuf_add_ch(&out, '<');
++				gbuf_add_ch(&out, '=');
+ 				stack4_replace_top(&state_stack, ST_IN_INT);
+ 			} else if (isdigit(c)) {
+ 				if (!num)
+@@ -620,11 +615,11 @@ static char *expand_short_expr(const char *expr_short)
+ 			break;
+ 		case ST_IN_INT:
+ 			if (isdigit(c)) {
+-				out[k++] = c;
++				gbuf_add_ch(&out, c);
+ 			} else {
+ 				i -= 1;
+ 				stack4_pop(&state_stack);
+-				out[k++] = ')';
++				gbuf_add_ch(&out, ')');
+ 			}
+ 			break;
+ 		case ST_MEM_INT:
+@@ -632,19 +627,18 @@ static char *expand_short_expr(const char *expr_short)
+ 				num[i_num++] = c;
+ 			} else {
+ 				if (c == '-') {
+-					out[k++] = '>';
+-					out[k++] = '=';
++					gbuf_add_ch(&out, '>');
++					gbuf_add_ch(&out, '=');
+ 					stack4_replace_top(&state_stack, ST_IN_2ND_INT);
+ 				} else {
+-					out[k++] = '=';
++					gbuf_add_ch(&out, '=');
+ 					i--;
+ 					stack4_pop(&state_stack);
+ 				}
+-				strncpy(out+k, num, i_num);
+-				k += i_num;
++				gbuf_add_bytes(&out, num, i_num);
+ 				i_num = 0;
+ 				if (c != '-')
+-					out[k++] = ')';
++					gbuf_add_ch(&out, ')');
+ 			}
+ 			break;
+ 		case ST_IN_2ND_INT:
+@@ -654,45 +648,43 @@ static char *expand_short_expr(const char *expr_short)
+ 				i--;
+ 				stack4_pop(&state_stack);
+ 				if (i_num > 0) {
+-					out[k++] = '&';
+-					strcpy(out+k, key);
+-					k += strlen(key);
+-					out[k++] = '<';
+-					out[k++] = '=';
+-					strncpy(out+k, num, i_num);
+-					k += i_num;
++					gbuf_add_ch(&out, '&');
++					gbuf_add_str(&out, key);
++					gbuf_add_ch(&out, '<');
++					gbuf_add_ch(&out, '=');
++					gbuf_add_bytes(&out, num, i_num);
+ 				}
+-				out[k++] = ')';
++				gbuf_add_ch(&out, ')');
+ 			}
+ 			break;
+ 		case ST_EXPECT_STR:
+-			out[k++] = '=';
++			gbuf_add_ch(&out, '=');
+ 			if (c == '"') {
+ 				stack4_replace_top(&state_stack, ST_IN_QUOTE_STR);
+-				out[k++] = c;
++				gbuf_add_ch(&out, c);
+ 			} else {
+ 				stack4_replace_top(&state_stack, ST_IN_STR);
+-				out[k++] = '"';
+-				out[k++] = '*';
+-				out[k++] = c;
++				gbuf_add_ch(&out, '"');
++				gbuf_add_ch(&out, '*');
++				gbuf_add_ch(&out, c);
+ 			}
+ 			break;
+ 		case ST_IN_QUOTE_STR:
+ 			if (c == '"' && expr_short[i-1] != '\\') {
+ 				stack4_pop(&state_stack);
+ 			}
+-			out[k++] = c;
++			gbuf_add_ch(&out, c);
+ 			break;
+ 		case ST_IN_STR:
+ 			/* isalnum() doesn't work for multi-byte characters */
+ 			if (c != '~' && c != '!' && c != '|' &&
+ 					c != '(' && c != ')' && c != '\0') {
+-				out[k++] = c;
++				gbuf_add_ch(&out, c);
+ 			} else {
+-				while (k > 0 && out[k-1] == ' ')
+-					k--;
+-				out[k++] = '*';
+-				out[k++] = '"';
++				while (out.len > 0 && out.buffer[out.len - 1] == ' ')
++					out.buffer[--out.len] = '\0';
++				gbuf_add_ch(&out, '*');
++				gbuf_add_ch(&out, '"');
+ 				i--;
+ 				stack4_pop(&state_stack);
+ 			}
+@@ -706,14 +698,14 @@ static char *expand_short_expr(const char *expr_short)
+ 	if (num)
+ 		free(num);
+ 
+-	d_print("expanded \"%s\" to \"%s\"\n", expr_short, out);
++	d_print("expanded \"%s\" to \"%s\"\n", expr_short, out.buffer);
+ 
+-	return out;
++	return gbuf_steal(&out);
+ 
+ error_exit:
+ 	if (num)
+ 		free(num);
+-	free(out);
++	gbuf_free(&out);
+ 	return NULL;
+ }
+ 
+diff --git a/format_print.c b/format_print.c
+index 6162b4a..8f59543 100644
+--- a/format_print.c
++++ b/format_print.c
+@@ -112,16 +112,16 @@ static void print_double(double num)
+ }
+ 
+ /* print '{,-}{h:,}mm:ss' */
+-static void print_time(int t)
++static void print_time(int time)
+ {
+-	int h, m, s;
++	unsigned int t = time, h, m, s;
+ 	char stack[32];
+ 	int neg = 0;
+ 	int p = 0;
+ 
+-	if (t < 0) {
++	if (time < 0) {
+ 		neg = 1;
+-		t *= -1;
++		t = -(unsigned int)time;
+ 	}
+ 	h = t / 3600;
+ 	t = t % 3600;
+@@ -346,7 +346,7 @@ static uchar format_skip_cond_expr(const char *format, int *s)
+ 		}
+ 		if (u == '.')
+ 			u = u_get_char(format, s);
+-		while (isdigit(u)) {
++		while (u_is_digit(u)) {
+ 			u = u_get_char(format, s);
+ 		}
+ 		if (u == '{') {
+@@ -366,7 +366,7 @@ static uchar format_skip_cond_expr(const char *format, int *s)
+ 					u = u_get_char(format, s);
+ 				if (u == '.')
+ 					u = u_get_char(format, s);
+-				while (isdigit(u))
++				while (u_is_digit(u))
+ 					u = u_get_char(format, s);
+ 				if (u == 0)
+ 					return 0;
+@@ -470,7 +470,7 @@ static void format_parse(int str_width, const char *format, const struct format_
+ 			u = u_get_char(format, &s);
+ 		}
+ 		width = 0;
+-		while (isdigit(u)) {
++		while (u_is_digit(u)) {
+ 			/* minimum length of this field */
+ 			width *= 10;
+ 			width += u - '0';
+@@ -645,7 +645,7 @@ static int format_valid_sub(const char *format, const struct format_option *fopt
+ 				pad_zero = 1;
+ 				u = u_get_char(format, &s);
+ 			}
+-			while (isdigit(u))
++			while (u_is_digit(u))
+ 				u = u_get_char(format, &s);
+ 			if (u == '%')
+ 				u = u_get_char(format, &s);
+diff --git a/glob.c b/glob.c
+index e6943fa..7461b59 100644
+--- a/glob.c
++++ b/glob.c
+@@ -191,11 +191,11 @@ static int do_glob_match(struct list_head *head, struct list_head *first, const
+ 
+ 		gitem = container_of(item, struct glob_item, node);
+ 		if (gitem->type == GLOB_TEXT) {
+-			int len = u_strlen(gitem->text);
++			size_t len;
+ 
+-			if (!u_strncase_equal_base(gitem->text, text, len))
++			if (!u_strncase_equal_base_len(gitem->text, text, u_strlen(gitem->text), &len))
+ 				return 0;
+-			text += strlen(gitem->text);
++			text += len;
+ 		} else if (gitem->type == GLOB_QMARK) {
+ 			uchar u;
+ 			int idx = 0;
+@@ -212,7 +212,6 @@ static int do_glob_match(struct list_head *head, struct list_head *first, const
+ 			struct list_head *next;
+ 			struct glob_item *next_gi;
+ 			const char *t;
+-			int tlen;
+ 
+ 			next = item->next;
+ 			if (next == head) {
+@@ -222,16 +221,18 @@ static int do_glob_match(struct list_head *head, struct list_head *first, const
+ 			next_gi = container_of(next, struct glob_item, node);
+ 			BUG_ON(next_gi->type != GLOB_TEXT);
+ 			t = next_gi->text;
+-			tlen = strlen(t);
+ 			while (1) {
+ 				const char *pos;
++				size_t len;
++				int idx = 0;
+ 
+-				pos = u_strcasestr_base(text, t);
++				pos = u_strcasestr_base_len(text, t, &len);
+ 				if (pos == NULL)
+ 					return 0;
+-				if (do_glob_match(head, next->next, pos + tlen))
++				if (do_glob_match(head, next->next, pos + len))
+ 					return 1;
+-				text = pos + 1;
++				u_get_char(pos, &idx);
++				text = pos + idx;
+ 			}
+ 		}
+ 		item = item->next;
+diff --git a/http.c b/http.c
+index c1b6779..522112c 100644
+--- a/http.c
++++ b/http.c
+@@ -95,14 +95,14 @@ int http_parse_uri(const char *uri, struct http_uri *u)
+ 		start = colon;
+ 
+ 		port = 0;
+-		while (*colon >= '0' && *colon <= '9') {
++		while (*colon >= '0' && *colon <= '9' && port <= 65535) {
+ 			port *= 10;
+ 			port += *colon - '0';
+ 			colon++;
+ 		}
+ 		u->port = port;
+ 
+-		if (colon == start || (*colon != 0 && *colon != '/')) {
++		if (colon == start || port > 65535 || (*colon != 0 && *colon != '/')) {
+ 			http_free_uri(u);
+ 			return -1;
+ 		}
+@@ -217,6 +217,7 @@ int http_open(struct http_get *hg, int timeout_ms)
+ close_exit:
+ 	save = errno;
+ 	close(hg->fd);
++	hg->fd = -1;
+ 	errno = save;
+ 	return -1;
+ }
+@@ -343,6 +344,8 @@ static int http_parse_response(char *str, struct http_get *hg)
+ 
+ 	hg->code = 0;
+ 	while (*str >= '0' && *str <= '9') {
++		if (hg->code > 999)
++			return -2;
+ 		hg->code *= 10;
+ 		hg->code += *str - '0';
+ 		str++;
+diff --git a/id3.c b/id3.c
+index efa16fa..02a5529 100644
+--- a/id3.c
++++ b/id3.c
+@@ -32,6 +32,7 @@
+ #include <string.h>
+ #include <strings.h>
+ #include <limits.h>
++#include <math.h>
+ 
+ enum {
+ 	ID3_ENCODING_ISO_8859_1 = 0x00,
+@@ -75,6 +76,7 @@ struct v2_frame_header {
+ #define V2_HEADER_EXPERIMENTAL	(1 << 5)
+ #define V2_HEADER_FOOTER	(1 << 4)
+ 
++#define V2_FRAME_GROUPING	(1 << 6)
+ #define V2_FRAME_COMPRESSED	(1 << 3) /* great idea!!1 */
+ #define V2_FRAME_ENCRYPTHED	(1 << 2) /* wow, this is very neat! */
+ #define V2_FRAME_UNSYNC		(1 << 1)
+@@ -470,7 +472,14 @@ static int v2_3_0_frame_header_parse(struct v2_frame_header *header, const char
+ 		header->id[i] = buf[i];
+ 	}
+ 	get_u32((const unsigned char *)(buf + 4), &header->size);
+-	header->flags = (buf[8] << 8) | buf[9];
++	/* v2.3 has different format flags, and no unsync or length indicator */
++	header->flags = 0;
++	if (buf[9] & 0x80)
++		header->flags |= V2_FRAME_COMPRESSED;
++	if (buf[9] & 0x40)
++		header->flags |= V2_FRAME_ENCRYPTHED;
++	if (buf[9] & 0x20)
++		header->flags |= V2_FRAME_GROUPING;
+ 	if (header->size == 0)
+ 		return 0;
+ 	id3_debug("%c%c%c%c %d\n", header->id[0], header->id[1], header->id[2],
+@@ -490,7 +499,7 @@ static int v2_4_0_frame_header_parse(struct v2_frame_header *header, const char
+ 	}
+ 	if (!u32_unsync((const unsigned char *)(buf + 4), &header->size))
+ 		return 0;
+-	header->flags = (buf[8] << 8) | buf[9];
++	header->flags = ((unsigned char)buf[8] << 8) | (unsigned char)buf[9];
+ 	if (header->size == 0)
+ 		return 0;
+ 	id3_debug("%c%c%c%c %d\n", header->id[0], header->id[1], header->id[2],
+@@ -743,7 +752,7 @@ static void decode_normal(struct id3tag *id3, const char *buf, int len, int enco
+ static size_t id3_skiplen(const char *buf, size_t len, int encoding)
+ {
+ 	if (encoding == ID3_ENCODING_ISO_8859_1 || encoding == ID3_ENCODING_UTF_8) {
+-		return strlen(buf) + 1;
++		return strnlen(buf, len) + 1;
+ 	} else {
+ 		int i = 0;
+ 		while (i + 1 < len) {
+@@ -927,7 +936,7 @@ static void decode_rva2(struct id3tag *id3, const char *buf, int len)
+ 	get_i16((unsigned char *)buf, &volume_adj);
+ 	buf += 2;
+ 
+-	peak_bits = *buf++;
++	peak_bits = (unsigned char)*buf++;
+ 
+ 	if (peak_bits == 0)
+ 		id3_debug("no peak data\n");
+@@ -955,7 +964,7 @@ static void decode_rva2(struct id3tag *id3, const char *buf, int len)
+ 
+ 	if (peak_bytes) {
+ 		peak_str = xnew(char, 32);
+-		snprintf(peak_str, 32, "%lf", ((double)peak * (1 << peak_shift)) / INT_MAX);
++		snprintf(peak_str, 32, "%lf", ldexp(peak, peak_shift) / INT_MAX);
+ 
+ 		add_v2(id3, audiophile_rg ? ID3_RG_ALBUM_PEAK : ID3_RG_TRACK_PEAK, peak_str);
+ 	}
+@@ -994,6 +1003,9 @@ static void v2_add_frame(struct id3tag *id3, struct v2_frame_header *fh, const c
+ 		return;
+ 	}
+ 
++	if (fh->size < 1)
++		return;
++
+ 	encoding = *buf++;
+ 	len = fh->size - 1;
+ 
+@@ -1042,29 +1054,29 @@ static void unsync(unsigned char *buf, int *lenp)
+ 
+ static int v2_read(struct id3tag *id3, int fd, const struct v2_header *header)
+ {
++	struct byte_reader r, frame;
++	const char *p;
+ 	char *buf;
+ 	int rc, buf_size;
+-	int frame_start, i;
+ 	int frame_header_size;
+ 
+ 	buf_size = header->size;
+ 	buf = xnew(char, buf_size);
+ 	rc = read_all(fd, buf, buf_size);
+-	if (rc == -1) {
++	if (rc != buf_size) {
+ 		free(buf);
+-		return rc;
++		return rc == -1 ? rc : -2;
+ 	}
++	r = (struct byte_reader){ buf, buf_size };
+ 
+-	frame_start = 0;
+ 	if (header->flags & V2_HEADER_EXTENDED) {
+ 		struct v2_extended_header ext;
+ 
+-		if (!v2_extended_header_parse(&ext, buf) || ext.size > buf_size) {
++		if (r.len < 4 || !v2_extended_header_parse(&ext, r.p) || !br_take(&r, ext.size)) {
+ 			id3_debug("extended header corrupted\n");
+ 			free(buf);
+ 			return -2;
+ 		}
+-		frame_start = ext.size;
+ 		/* should check if update flag is set */
+ 	}
+ 
+@@ -1072,46 +1084,55 @@ static int v2_read(struct id3tag *id3, int fd, const struct v2_header *header)
+ 	if (header->ver_major == 2)
+ 		frame_header_size = 6;
+ 
+-	i = frame_start;
+-	while (i < buf_size - frame_header_size) {
++	while ((p = br_take(&r, frame_header_size))) {
+ 		struct v2_frame_header fh;
+-		int len_unsync;
+ 
+ 		if (header->ver_major == 2) {
+-			if (!v2_2_0_frame_header_parse(&fh, buf + i))
++			if (!v2_2_0_frame_header_parse(&fh, p))
+ 				break;
+ 		} else if (header->ver_major == 3) {
+-			if (!v2_3_0_frame_header_parse(&fh, buf + i))
++			if (!v2_3_0_frame_header_parse(&fh, p))
+ 				break;
+ 		} else {
+ 			/* assume v2.4 */
+-			if (!v2_4_0_frame_header_parse(&fh, buf + i))
++			if (!v2_4_0_frame_header_parse(&fh, p))
+ 				break;
+ 		}
+ 
+-		i += frame_header_size;
+-
+-		if (fh.size > buf_size - i) {
++		if (!br_sub(&r, fh.size, &frame)) {
+ 			id3_debug("frame too big\n");
+ 			break;
+ 		}
+ 
++		if (fh.flags & (V2_FRAME_COMPRESSED | V2_FRAME_ENCRYPTHED)) {
++			id3_debug("skipping compressed or encrypted frame\n");
++			continue;
++		}
++
++		/* the group id byte comes before the data length indicator */
++		if ((fh.flags & V2_FRAME_GROUPING) && !br_take(&frame, 1)) {
++			id3_debug("frame too small\n");
++			break;
++		}
++
+ 		if (fh.flags & V2_FRAME_LEN_INDICATOR) {
+ 			/*
+ 			 * Ignore the frame length 4-byte field
+ 			 */
+-			i	+= 4;
+-			fh.size	-= 4;
++			if (!br_take(&frame, 4)) {
++				id3_debug("frame too small\n");
++				break;
++			}
+ 		}
+ 
+-		len_unsync = fh.size;
+-
+-		if ((fh.flags & V2_FRAME_UNSYNC) || (header->flags & V2_HEADER_UNSYNC))
+-			unsync((unsigned char *)(buf + i), (int *)&fh.size);
+-
+-		v2_add_frame(id3, &fh, buf + i);
++		fh.size = frame.len;
++		if ((fh.flags & V2_FRAME_UNSYNC) || (header->flags & V2_HEADER_UNSYNC)) {
++			int len = frame.len;
++			unsync((unsigned char *)frame.p, &len);
++			fh.size = len;
++		}
+ 
+-		i += len_unsync;
++		v2_add_frame(id3, &fh, frame.p);
+ 	}
+ 
+ 	free(buf);
+@@ -1167,7 +1188,7 @@ int id3_read_tags(struct id3tag *id3, int fd, unsigned int flags)
+ 		rc = read_all(fd, buf, 10);
+ 		if (rc == -1)
+ 			goto rc_error;
+-		if (v2_header_parse(&header, buf)) {
++		if (rc == 10 && v2_header_parse(&header, buf)) {
+ 			rc = v2_read(id3, fd, &header);
+ 			if (rc)
+ 				goto rc_error;
+@@ -1181,6 +1202,8 @@ int id3_read_tags(struct id3tag *id3, int fd, unsigned int flags)
+ 			rc = read_all(fd, buf, 138);
+ 			if (rc == -1)
+ 				goto rc_error;
++			if (rc != 138)
++				goto error;
+ 
+ 			if (is_v1(buf + 10)) {
+ 				if (flags & ID3_V1) {
+diff --git a/input.c b/input.c
+index ed07656..5143e87 100644
+--- a/input.c
++++ b/input.c
+@@ -197,7 +197,20 @@ static void keyvals_add_basic_auth(struct growing_keyvals *c,
+ 	}
+ }
+ 
++static int do_http_get_open(struct http_get *hg, const char *uri, int redirections);
++
+ static int do_http_get(struct http_get *hg, const char *uri, int redirections)
++{
++	int rc = do_http_get_open(hg, uri, redirections);
++
++	if (rc && hg->fd >= 0) {
++		close(hg->fd);
++		hg->fd = -1;
++	}
++	return rc;
++}
++
++static int do_http_get_open(struct http_get *hg, const char *uri, int redirections)
+ {
+ 	GROWING_KEYVALS(h);
+ 	int i, rc;
+@@ -261,6 +274,7 @@ static int do_http_get(struct http_get *hg, const char *uri, int redirections)
+ 		redirloc = xstrdup(val);
+ 		http_get_free(hg);
+ 		close(hg->fd);
++		hg->fd = -1;
+ 
+ 		rc = do_http_get(hg, redirloc, redirections);
+ 
+@@ -343,10 +357,8 @@ static int handle_line(void *data, const char *uri)
+ 	rpd->rc = do_http_get(&hg, uri, 0);
+ 	if (rpd->rc) {
+ 		rpd->ip->http_code = hg.code;
++		free(rpd->ip->http_reason);
+ 		rpd->ip->http_reason = hg.reason;
+-		if (hg.fd >= 0)
+-			close(hg.fd);
+-
+ 		hg.reason = NULL;
+ 		http_get_free(&hg);
+ 		return 0;
+@@ -387,6 +399,7 @@ static int open_remote(struct input_plugin *ip)
+ 	rc = do_http_get(&hg, d->filename, 0);
+ 	if (rc) {
+ 		ip->http_code = hg.code;
++		free(ip->http_reason);
+ 		ip->http_reason = hg.reason;
+ 		hg.reason = NULL;
+ 		http_get_free(&hg);
+@@ -431,8 +444,20 @@ static void ip_init(struct input_plugin *ip, char *filename)
+ static void ip_reset(struct input_plugin *ip, int close_fd)
+ {
+ 	int fd = ip->data.fd;
++	int http_code = ip->http_code;
++	char *http_reason = ip->http_reason;
++
+ 	free(ip->data.metadata);
++	free(ip->data.icy_name);
++	free(ip->data.icy_genre);
++	free(ip->data.icy_url);
++	free(ip->data.icy_br);
+ 	ip_init(ip, ip->data.filename);
++
++	/* for ip_get_error_msg */
++	ip->http_code = http_code;
++	ip->http_reason = http_reason;
++
+ 	if (fd != -1) {
+ 		if (close_fd)
+ 			close(fd);
+@@ -577,6 +602,7 @@ void ip_delete(struct input_plugin *ip)
+ {
+ 	if (ip->open)
+ 		ip_close(ip);
++	free(ip->http_reason);
+ 	free(ip->data.filename);
+ 	free(ip);
+ }
+@@ -606,6 +632,7 @@ int ip_open(struct input_plugin *ip)
+ 	if (rc) {
+ 		d_print("opening `%s' failed: %d %s\n", ip->data.filename, rc,
+ 				rc == -1 ? strerror(errno) : "");
++		/* not open yet, plugin is responsible for cleaning up */
+ 		ip_reset(ip, 1);
+ 		return rc;
+ 	}
+@@ -613,9 +640,11 @@ int ip_open(struct input_plugin *ip)
+ 	unsigned bits = sf_get_bits(ip->data.sf);
+ 	unsigned channels = sf_get_channels(ip->data.sf);
+ 	unsigned rate = sf_get_rate(ip->data.sf);
+-	if (!bits || !channels || !rate) {
++	if (!bits || !channels || channels > CHANNELS_MAX || !rate) {
+ 		d_print("corrupt file: bits = %u, channels = %u, rate = %u\n",
+ 				bits, channels, rate);
++		ip->ops->close(&ip->data);
++		ip_reset(ip, 1);
+ 		return -IP_ERROR_FILE_FORMAT;
+ 	}
+ 
+diff --git a/ip/aac.c b/ip/aac.c
+index 954740b..d87c0ae 100644
+--- a/ip/aac.c
++++ b/ip/aac.c
+@@ -424,16 +424,31 @@ static int aac_duration(struct input_plugin_data *ip_data)
+ 	struct aac_private *priv = ip_data->private;
+ 	NeAACDecFrameInfo frame_info;
+ 	int samples = 0, bytes = 0, frames = 0;
+-	off_t file_size;
++	int saved_len, saved_pos, rc;
++	off_t file_size, pos;
++	char *saved;
+ 
+-	file_size = lseek(ip_data->fd, 0, SEEK_END);
+-	if (file_size == -1)
++	/* this can be called during playback, so restore the read state after */
++	pos = lseek(ip_data->fd, 0, SEEK_CUR);
++	if (pos == -1)
+ 		return -IP_ERROR_FUNCTION_NOT_SUPPORTED;
++	saved = xnew(char, BUFFER_SIZE);
++	memcpy(saved, priv->rbuf, BUFFER_SIZE);
++	saved_len = priv->rbuf_len;
++	saved_pos = priv->rbuf_pos;
++
++	file_size = lseek(ip_data->fd, 0, SEEK_END);
++	if (file_size == -1) {
++		rc = -IP_ERROR_FUNCTION_NOT_SUPPORTED;
++		goto out;
++	}
+ 
+ 	/* Seek to the middle of the file. There is almost always silence at
+ 	 * the beginning, which gives wrong results. */
+-	if (lseek(ip_data->fd, file_size/2, SEEK_SET) == -1)
+-		return -IP_ERROR_FUNCTION_NOT_SUPPORTED;
++	if (lseek(ip_data->fd, file_size/2, SEEK_SET) == -1) {
++		rc = -IP_ERROR_FUNCTION_NOT_SUPPORTED;
++		goto out;
++	}
+ 
+ 	priv->rbuf_pos = 0;
+ 	priv->rbuf_len = 0;
+@@ -456,11 +471,13 @@ static int aac_duration(struct input_plugin_data *ip_data)
+ 		buffer_consume(ip_data, frame_info.bytesconsumed);
+ 	}
+ 
+-	if (frames == 0)
+-		return -IP_ERROR_FUNCTION_NOT_SUPPORTED;
+-
+ 	NeAACDecPostSeekReset(priv->decoder, 0);
+ 
++	if (frames == 0) {
++		rc = -IP_ERROR_FUNCTION_NOT_SUPPORTED;
++		goto out;
++	}
++
+ 	samples /= frames;
+ 	samples /= priv->channels;
+ 	bytes /= frames;
+@@ -470,7 +487,17 @@ static int aac_duration(struct input_plugin_data *ip_data)
+ 
+ 	priv->object_type = frame_info.object_type;
+ 
+-	return ((file_size / bytes) * samples) / priv->sample_rate;
++	rc = ((file_size / bytes) * samples) / priv->sample_rate;
++out:
++	/* the decoder reused its sample buffer, so drop any pending overflow */
++	priv->overflow_buf_len = 0;
++	memcpy(priv->rbuf, saved, BUFFER_SIZE);
++	priv->rbuf_len = saved_len;
++	priv->rbuf_pos = saved_pos;
++	free(saved);
++	if (lseek(ip_data->fd, pos, SEEK_SET) == -1)
++		return -IP_ERROR_FUNCTION_NOT_SUPPORTED;
++	return rc;
+ }
+ 
+ static long aac_bitrate(struct input_plugin_data *ip_data)
+diff --git a/ip/cue.c b/ip/cue.c
+index d4aa97c..77f9907 100644
+--- a/ip/cue.c
++++ b/ip/cue.c
+@@ -111,6 +111,13 @@ static int cue_open(struct input_plugin_data *ip_data)
+ 	}
+ 
+ 	child_filename = _make_absolute_path(priv->cue_filename, t->file);
++	if (is_url(child_filename)) {
++		/* e.g. a cue sheet referencing itself */
++		d_print("refusing to open url from cue sheet: %s\n", child_filename);
++		free(child_filename);
++		rc = -IP_ERROR_FILE_FORMAT;
++		goto cue_read_failed;
++	}
+ 	priv->child = ip_new(child_filename);
+ 	free(child_filename);
+ 
+@@ -133,8 +140,10 @@ static int cue_open(struct input_plugin_data *ip_data)
+ 		priv->end_offset = -1;
+ 
+ 	ip_data->fd = open(ip_get_filename(priv->child), O_RDONLY);
+-	if (ip_data->fd == -1)
++	if (ip_data->fd == -1) {
++		rc = -IP_ERROR_ERRNO;
+ 		goto ip_open_failed;
++	}
+ 
+ 	ip_data->private = priv;
+ 	ip_data->sf = ip_get_sf(priv->child);
+diff --git a/ip/ffmpeg.c b/ip/ffmpeg.c
+index 09848c8..138c9eb 100644
+--- a/ip/ffmpeg.c
++++ b/ip/ffmpeg.c
+@@ -42,6 +42,15 @@ struct ffmpeg_private {
+ 	SwrContext *swr;
+ 	int stream_index;
+ 
++#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 24, 100)
++	AVChannelLayout swr_in_layout;
++#else
++	uint64_t swr_in_layout;
++	int swr_in_channels;
++#endif
++	int swr_in_format;
++	int swr_in_rate;
++
+ 	AVPacket *pkt;
+ 	AVFrame *frame;
+ 	double seek_ts;
+@@ -121,7 +130,7 @@ static int ffmpeg_open_input(struct input_plugin_data *ip_data,
+ 	codec = avcodec_find_decoder(cp->codec_id);
+ 	if (!codec) {
+ 		d_print("codec (id: %d, name: %s) not found\n",
+-				cc->codec_id, avcodec_get_name(cc->codec_id));
++				cp->codec_id, avcodec_get_name(cp->codec_id));
+ 		err = -IP_ERROR_UNSUPPORTED_FILE_TYPE;
+ 		goto err_silent;
+ 	}
+@@ -136,6 +145,17 @@ static int ffmpeg_open_input(struct input_plugin_data *ip_data,
+ 		goto err;
+ 	}
+ 
++#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 24, 100)
++	int channels = cc->ch_layout.nb_channels;
++#else
++	int channels = cc->channels;
++#endif
++	if (channels < 1 || channels > CHANNELS_MAX) {
++		d_print("unsupported channel count: %d\n", channels);
++		err = -IP_ERROR_SAMPLE_FORMAT;
++		goto err_silent;
++	}
++
+ 	priv->format_ctx = ic;
+ 	priv->codec_ctx = cc;
+ 	priv->codec = codec;
+@@ -225,6 +245,9 @@ static void ffmpeg_free(struct ffmpeg_private *priv)
+ 	avformat_close_input(&priv->format_ctx);
+ 
+ 	swr_free(&priv->swr);
++#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 24, 100)
++	av_channel_layout_uninit(&priv->swr_in_layout);
++#endif
+ 
+ 	av_frame_free(&priv->frame);
+ 	av_packet_free(&priv->pkt);
+@@ -251,6 +274,14 @@ static int ffmpeg_open(struct input_plugin_data *ip_data)
+ 	ffmpeg_set_sf_and_swr_opts(priv.swr, priv.codec_ctx,
+ 			&ip_data->sf, &out_sample_fmt);
+ 	swr_init(priv.swr);
++#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 24, 100)
++	av_channel_layout_copy(&priv.swr_in_layout, &priv.codec_ctx->ch_layout);
++#else
++	priv.swr_in_layout = av_get_default_channel_layout(priv.codec_ctx->channels);
++	priv.swr_in_channels = priv.codec_ctx->channels;
++#endif
++	priv.swr_in_format = priv.codec_ctx->sample_fmt;
++	priv.swr_in_rate = priv.codec_ctx->sample_rate;
+ 
+ 	err = ffmpeg_init_swr_frame(&priv, ip_data->sf, out_sample_fmt);
+ 	if (err < 0) {
+@@ -313,9 +344,9 @@ static void ffmpeg_skip_frame_part(struct ffmpeg_private *priv)
+ 
+ 	int bps = av_get_bytes_per_sample(priv->frame->format);
+ #if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 24, 100)
+-	int channels = priv->codec_ctx->ch_layout.nb_channels;
++	int channels = priv->frame->ch_layout.nb_channels;
+ #else
+-	int channels = priv->codec_ctx->channels;
++	int channels = priv->frame->channels;
+ #endif
+ 
+ 	priv->frame->nb_samples -= priv->skip_samples;
+@@ -380,9 +411,57 @@ err:
+ 	return -IP_ERROR_INTERNAL;
+ }
+ 
++static int ffmpeg_update_swr(struct ffmpeg_private *priv)
++{
++	AVFrame *frame = priv->frame;
++	int res;
++
++#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 24, 100)
++	if (frame->ch_layout.order == AV_CHANNEL_ORDER_UNSPEC)
++		av_channel_layout_default(&frame->ch_layout, frame->ch_layout.nb_channels);
++	if (!av_channel_layout_compare(&frame->ch_layout, &priv->swr_in_layout) &&
++			frame->format == priv->swr_in_format &&
++			frame->sample_rate == priv->swr_in_rate)
++		return 0;
++#else
++	if (!frame->channel_layout)
++		frame->channel_layout = av_get_default_channel_layout(frame->channels);
++	if (frame->channel_layout == priv->swr_in_layout &&
++			frame->channels == priv->swr_in_channels &&
++			frame->format == priv->swr_in_format &&
++			frame->sample_rate == priv->swr_in_rate)
++		return 0;
++#endif
++
++	d_print("input format changed, reconfiguring swr\n");
++	swr_close(priv->swr);
++	res = swr_config_frame(priv->swr, priv->swr_frame, frame);
++	if (res >= 0)
++		res = swr_init(priv->swr);
++	if (res < 0) {
++		d_print("%s\n", ffmpeg_errmsg(res));
++		return -IP_ERROR_INTERNAL;
++	}
++
++#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 24, 100)
++	av_channel_layout_uninit(&priv->swr_in_layout);
++	av_channel_layout_copy(&priv->swr_in_layout, &frame->ch_layout);
++#else
++	priv->swr_in_layout = frame->channel_layout;
++	priv->swr_in_channels = frame->channels;
++#endif
++	priv->swr_in_format = frame->format;
++	priv->swr_in_rate = frame->sample_rate;
++	return 0;
++}
++
+ static int ffmpeg_convert_frame(struct ffmpeg_private *priv)
+ {
+-	int res = swr_convert(priv->swr,
++	int res = ffmpeg_update_swr(priv);
++	if (res < 0)
++		return res;
++
++	res = swr_convert(priv->swr,
+ 			priv->swr_frame->extended_data,
+ 			priv->swr_frame_samples_cap,
+ 			(const uint8_t **)priv->frame->extended_data,
+diff --git a/ip/flac.c b/ip/flac.c
+index 5604904..014b87e 100644
+--- a/ip/flac.c
++++ b/ip/flac.c
+@@ -177,11 +177,13 @@ static FLAC__StreamDecoderWriteStatus write_cb(const Dec *dec, const FLAC__Frame
+ 	depth = frame->header.bits_per_sample;
+ 	if (!depth)
+ 		depth = priv->bps;
++	if (depth > bits)
++		return FLAC__STREAM_DECODER_WRITE_STATUS_ABORT;
+ 	nch = frame->header.channels;
+ 	dest = priv->buf + priv->buf_wpos;
+ 	for (i = 0; i < frames; i++) {
+ 		for (ch = 0; ch < channels; ch++) {
+-			src = LE32(buf[ch % nch][i] << (bits - depth));
++			src = LE32((int32_t)((uint32_t)buf[ch % nch][i] << (bits - depth)));
+ 			memcpy(dest, &src, bits / 8);
+ 			dest += bits / 8;
+ 		}
+@@ -236,6 +238,9 @@ static void metadata_cb(const Dec *dec, const FLAC__StreamMetadata *metadata, vo
+ 				const char *str = (const char *)metadata->data.vorbis_comment.comments[i].entry;
+ 				char *key, *val;
+ 
++				/* empty comments are NULL in libFLAC < 1.4 */
++				if (!str)
++					continue;
+ 				val = strchr(str, '=');
+ 				if (!val)
+ 					continue;
+@@ -479,7 +484,7 @@ static int flac_duration(struct input_plugin_data *ip_data)
+ {
+ 	struct flac_private *priv = ip_data->private;
+ 
+-	return priv->duration;
++	return clamp_to_int(priv->duration);
+ }
+ 
+ static long flac_bitrate(struct input_plugin_data *ip_data)
+diff --git a/ip/modplug.c b/ip/modplug.c
+index 77782ef..997bb25 100644
+--- a/ip/modplug.c
++++ b/ip/modplug.c
+@@ -29,6 +29,7 @@
+ #include <unistd.h>
+ #include <stdlib.h>
+ #include <errno.h>
++#include <limits.h>
+ 
+ struct mod_private {
+ 	ModPlugFile *file;
+@@ -48,6 +49,8 @@ static int mod_open(struct input_plugin_data *ip_data)
+ 		return -IP_ERROR_ERRNO;
+ 	if (lseek(ip_data->fd, 0, SEEK_SET) == -1)
+ 		return -IP_ERROR_ERRNO;
++	if (size > INT_MAX)
++		return -IP_ERROR_FILE_FORMAT;
+ 
+ 	contents = xnew(char, size);
+ 	rc = read_all(ip_data->fd, contents, size);
+diff --git a/ip/mpc.c b/ip/mpc.c
+index 9a3ebae..438e0b7 100644
+--- a/ip/mpc.c
++++ b/ip/mpc.c
+@@ -437,7 +437,7 @@ static char *mpc_codec_profile(struct input_plugin_data *ip_data)
+ 		while (*profile == '\'')
+ 			profile++;
+ 		s = xstrdup(profile);
+-		for (i = strlen(s) - 1; s[i] == '\'' && i >= 0; i--)
++		for (i = strlen(s) - 1; i >= 0 && s[i] == '\''; i--)
+ 			s[i] = '\0';
+ 	}
+ 
+diff --git a/ip/nomad.c b/ip/nomad.c
+index be249e5..47751a2 100644
+--- a/ip/nomad.c
++++ b/ip/nomad.c
+@@ -30,6 +30,7 @@
+ #include "../xmalloc.h"
+ #include "../debug.h"
+ #include "../misc.h"
++#include "../utils.h"
+ 
+ #include <mad.h>
+ #include <stdio.h>
+@@ -422,7 +423,7 @@ static void calc_bitrate_fast(struct nomad *nomad)
+ 		nomad->info.vbr = 0;
+ 
+ 	if (nomad->has_xing && (nomad->xing.flags & XING_BYTES) && nomad->xing.bytes)
+-		nomad->info.avg_bitrate = (nomad->xing.bytes * 8.0) / nomad->info.duration;
++		nomad->info.avg_bitrate = clamp_to_int((nomad->xing.bytes * 8.0) / nomad->info.duration);
+ 	else
+ 		nomad->info.avg_bitrate = nomad->frame.header.bitrate;
+ }
+@@ -792,7 +793,7 @@ int nomad_time_seek(struct nomad *nomad, double pos)
+ 		int ki;
+ 
+ 		k = pos / nomad->info.duration * 100.0;
+-		ki = k;
++		ki = clamp(clamp_to_int(k), 0, 99);
+ 		tmp_pos = ((double)ki) / 100.0 * nomad->info.duration;
+ 		nomad->timer.seconds = (signed int)tmp_pos;
+ 		nomad->timer.fraction = (tmp_pos - (double)nomad->timer.seconds) * MAD_TIMER_RESOLUTION;
+diff --git a/ip/opus.c b/ip/opus.c
+index 36ae70c..fe8f4a4 100644
+--- a/ip/opus.c
++++ b/ip/opus.c
+@@ -21,6 +21,7 @@
+ #include "../read_wrapper.h"
+ #include "../debug.h"
+ #include "../comment.h"
++#include "../utils.h"
+ 
+ #include <opusfile.h>
+ 
+@@ -276,7 +277,7 @@ static int opus_duration(struct input_plugin_data *ip_data)
+ 	if (samples < 0)
+ 		return -IP_ERROR_FUNCTION_NOT_SUPPORTED;
+ 
+-	return samples / SAMPLING_RATE;
++	return clamp_to_int(samples / SAMPLING_RATE);
+ }
+ 
+ static long opus_bitrate(struct input_plugin_data *ip_data)
+diff --git a/ip/vorbis.c b/ip/vorbis.c
+index ef5b521..787a662 100644
+--- a/ip/vorbis.c
++++ b/ip/vorbis.c
+@@ -24,6 +24,7 @@
+ #include "../config/tremor.h"
+ #endif
+ #include "../comment.h"
++#include "../utils.h"
+ 
+ #ifdef CONFIG_TREMOR
+ #include <tremor/ivorbisfile.h>
+@@ -257,7 +258,14 @@ static int vorbis_read(struct input_plugin_data *ip_data, char *buffer, int coun
+ 	default:
+ 		if (rc < 0) {
+ 			d_print("error: %d\n", rc);
+-			rc = -IP_ERROR_FILE_FORMAT;
++			return -IP_ERROR_FILE_FORMAT;
++		}
++		/* links of a chained stream can have a different format */
++		vorbis_info *vi = ov_info(&priv->vf, current_section);
++		if (vi->channels != sf_get_channels(ip_data->sf) ||
++				vi->rate != sf_get_rate(ip_data->sf)) {
++			d_print("format changed in link %d\n", current_section);
++			return -IP_ERROR_FILE_FORMAT;
+ 		}
+ 		return rc;
+ 	}
+@@ -327,7 +335,7 @@ static int vorbis_read_comments(struct input_plugin_data *ip_data,
+ static int vorbis_duration(struct input_plugin_data *ip_data)
+ {
+ 	struct vorbis_private *priv;
+-	int duration;
++	double duration;
+ 
+ 	priv = ip_data->private;
+ 	duration = ov_time_total(&priv->vf, -1);
+@@ -336,7 +344,7 @@ static int vorbis_duration(struct input_plugin_data *ip_data)
+ #ifdef CONFIG_TREMOR
+ 	duration = (duration + 500) / 1000;
+ #endif
+-	return duration;
++	return clamp_to_int(duration);
+ }
+ 
+ static long vorbis_bitrate(struct input_plugin_data *ip_data)
+@@ -374,14 +382,16 @@ static char *vorbis_codec_profile(struct input_plugin_data *ip_data)
+ 	if (b <= 0)
+ 		return NULL;
+ 
+-	if (vi->channels > 2 || vi->rate < 44100) {
++	if (vi->channels > 2 || vi->rate < 44100 ||
++			b < rate_mapping_44[vi->channels - 1][0] ||
++			b > rate_mapping_44[vi->channels - 1][11]) {
+ 		sprintf(buf, "%ldkbps", b / 1000);
+ 	} else {
+ 		const long *map = rate_mapping_44[vi->channels - 1];
+ 		float q;
+ 		int i;
+ 
+-		for (i = 0; i < 12-1; i++) {
++		for (i = 0; i < 12-2; i++) {
+ 			if (b >= map[i] && b < map[i+1])
+ 				break;
+ 		}
+diff --git a/ip/wav.c b/ip/wav.c
+index 9bc5f98..52d8535 100644
+--- a/ip/wav.c
++++ b/ip/wav.c
+@@ -36,6 +36,8 @@
+ 
+ #define WAVE_WRONG_HEADER 1
+ 
++#define WAVE_MAX_LIST_SIZE (1024 * 1024)
++
+ struct wav_private {
+ 	off_t pcm_start;
+ 	unsigned int pcm_size;
+@@ -75,6 +77,43 @@ static int read_named_chunk_header(int fd, const char *name, unsigned int *size)
+ 	return 0;
+ }
+ 
++static int is_chunk_id(const char *id)
++{
++	int i;
++
++	for (i = 0; i < 4; i++) {
++		if (id[i] < 0x20 || id[i] > 0x7e)
++			return 0;
++	}
++	return 1;
++}
++
++/*
++ * chunks are padded to an even size, but some writers leave out the pad byte,
++ * so skip it unless a chunk id starts right after the chunk
++ */
++static int skip_pad(int fd, unsigned int size)
++{
++	char id[4];
++	off_t pos;
++
++	if (!(size & 1))
++		return 0;
++	pos = lseek(fd, 0, SEEK_CUR);
++	if (pos == -1)
++		return -1;
++	if (read_all(fd, id, 4) != 4 || !is_chunk_id(id))
++		pos++;
++	return lseek(fd, pos, SEEK_SET) == -1 ? -1 : 0;
++}
++
++static int skip_chunk(int fd, unsigned int size)
++{
++	if (lseek(fd, (off_t)size, SEEK_CUR) == -1)
++		return -1;
++	return skip_pad(fd, size);
++}
++
+ static int find_chunk(int fd, const char *name, unsigned int *size)
+ {
+ 	int rc;
+@@ -84,7 +123,7 @@ static int find_chunk(int fd, const char *name, unsigned int *size)
+ 		if (rc != WAVE_WRONG_HEADER)
+ 			return rc;
+ 		d_print("seeking %u\n", *size);
+-		if (lseek(fd, *size, SEEK_CUR) == -1) {
++		if (skip_chunk(fd, *size)) {
+ 			d_print("seek failed\n");
+ 			return -IP_ERROR_ERRNO;
+ 		}
+@@ -142,6 +181,13 @@ static int wav_open(struct input_plugin_data *ip_data)
+ 		rc = -IP_ERROR_FILE_FORMAT;
+ 		goto error_exit;
+ 	}
++	if (skip_pad(ip_data->fd, fmt_size)) {
++		save = errno;
++		free(fmt);
++		errno = save;
++		rc = -IP_ERROR_ERRNO;
++		goto error_exit;
++	}
+ 	{
+ 		unsigned int format_tag, channels, rate, bits, channel_mask = 0;
+ 
+@@ -184,7 +230,8 @@ static int wav_open(struct input_plugin_data *ip_data)
+ 			rc = -IP_ERROR_UNSUPPORTED_FILE_TYPE;
+ 			goto error_exit;
+ 		}
+-		if ((bits != 8 && bits != 16 && bits != 24 && bits != 32) || channels < 1) {
++		if ((bits != 8 && bits != 16 && bits != 24 && bits != 32) ||
++				channels < 1 || channels > CHANNELS_MAX || rate < 1) {
+ 			rc = -IP_ERROR_SAMPLE_FORMAT;
+ 			goto error_exit;
+ 		}
+@@ -239,7 +286,7 @@ static int wav_read(struct input_plugin_data *ip_data, char *buffer, int _count)
+ 	unsigned int count = _count;
+ 	int rc;
+ 
+-	if (priv->pos == priv->pcm_size) {
++	if (priv->pos >= priv->pcm_size) {
+ 		/* eof */
+ 		return 0;
+ 	}
+@@ -261,9 +308,12 @@ static int wav_read(struct input_plugin_data *ip_data, char *buffer, int _count)
+ static int wav_seek(struct input_plugin_data *ip_data, double _offset)
+ {
+ 	struct wav_private *priv = ip_data->private;
++	double pos = _offset * (double)priv->sec_size + 0.5;
+ 	unsigned int offset;
+ 
+-	offset = (unsigned int)(_offset * (double)priv->sec_size + 0.5);
++	if (pos < 0)
++		pos = 0;
++	offset = pos >= priv->pcm_size ? priv->pcm_size : (unsigned int)pos;
+ 	/* align to frame size */
+ 	offset -= offset % priv->frame_size;
+ 	priv->pos = offset;
+@@ -298,6 +348,24 @@ static const char *lookup_key(const char *key)
+ 	return NULL;
+ }
+ 
++static void parse_info(struct growing_keyvals *c, struct byte_reader r)
++{
++	struct byte_reader val;
++	const char *id, *key;
++	char name[4+1];
++	uint32_t size;
++
++	name[4] = '\0';
++	while ((id = br_take(&r, 4)) && br_le32(&r, &size) && br_sub(&r, size, &val)) {
++		if ((size & 1) && !(r.len >= 4 && is_chunk_id(r.p)))
++			br_take(&r, 1);
++		memcpy(name, id, 4);
++		key = lookup_key(name);
++		if (key)
++			comments_add(c, key, xstrndup(val.p, val.len));
++	}
++}
++
+ static int wav_read_comments(struct input_plugin_data *ip_data,
+ 		struct keyval **comments)
+ {
+@@ -305,6 +373,7 @@ static int wav_read_comments(struct input_plugin_data *ip_data,
+ 	struct wav_private *priv;
+ 	unsigned int size;
+ 	char id[4+1];
++	char *buf;
+ 	int rc = 0;
+ 
+ 	priv = ip_data->private;
+@@ -322,30 +391,25 @@ static int wav_read_comments(struct input_plugin_data *ip_data,
+ 		if (strcmp(id, "data") == 0) {
+ 			rc = 0;
+ 			break;
+-		} else if (strcmp(id, "LIST") == 0) {
+-			char buf[4];
+-			rc = read_all(ip_data->fd, buf, 4);
+-			if (rc == -1)
++		}
++		if (strcmp(id, "LIST") == 0 && size >= 4 && size <= WAVE_MAX_LIST_SIZE) {
++			buf = xnew(char, size);
++			if (read_all(ip_data->fd, buf, size) != (ssize_t)size) {
++				free(buf);
++				rc = -1;
+ 				break;
++			}
+ 			if (memcmp(buf, "INFO", 4) == 0)
+-				continue;
+-			size -= 4;
+-		} else {
+-			const char *key = lookup_key(id);
+-			if (key) {
+-				char *val = xnew(char, size + 1);
+-				rc = read_all(ip_data->fd, val, size);
+-				if (rc == -1) {
+-					free(val);
+-					break;
+-				}
+-				val[rc] = '\0';
+-				comments_add(&c, key, val);
+-				continue;
++				parse_info(&c, (struct byte_reader){ buf + 4, size - 4 });
++			free(buf);
++			if (skip_pad(ip_data->fd, size)) {
++				rc = -1;
++				break;
+ 			}
++			continue;
+ 		}
+ 
+-		if (lseek(ip_data->fd, size, SEEK_CUR) == -1) {
++		if (skip_chunk(ip_data->fd, size)) {
+ 			rc = -1;
+ 			break;
+ 		}
+diff --git a/ip/wavpack.c b/ip/wavpack.c
+index 43ac5d6..0384027 100644
+--- a/ip/wavpack.c
++++ b/ip/wavpack.c
+@@ -66,15 +66,17 @@ static int32_t read_bytes(void *data, void *ptr, int32_t count)
+ 		count--;
+ 		n++;
+ 	}
++	if (count <= 0)
++		return n;
+ 
+ 	rc = read(file->fd, ptr, count);
+ 	if (rc == -1) {
+ 		d_print("error: %s\n", strerror(errno));
+-		return 0;
++		return n;
+ 	}
+ 	if (rc == 0) {
+ 		errno = 0;
+-		return 0;
++		return n;
+ 	}
+ 	return rc + n;
+ }
+@@ -164,6 +166,7 @@ static int wavpack_open(struct input_plugin_data *ip_data)
+ 	struct stat st;
+ 	char msg[80];
+ 	int channel_mask = 0;
++	int channels;
+ 
+ 	const struct wavpack_private priv_init = {
+ 		.wv_file = {
+@@ -210,10 +213,21 @@ static int wavpack_open(struct input_plugin_data *ip_data)
+ 		return -IP_ERROR_FILE_FORMAT;
+ 	}
+ 
++	channels = WavpackGetReducedChannels(priv->wpc);
++	if (channels < 1 || channels > CHANNELS_MAX) {
++		d_print("unsupported channel count: %d\n", channels);
++		WavpackCloseFile(priv->wpc);
++		if (priv->has_wvc)
++			close(priv->wvc_file.fd);
++		free(priv);
++		ip_data->private = NULL;
++		return -IP_ERROR_SAMPLE_FORMAT;
++	}
++
+ 	ip_data->sf = sf_rate(WavpackGetSampleRate(priv->wpc))
+-		| sf_channels(WavpackGetReducedChannels(priv->wpc))
+-		| sf_bits(WavpackGetBitsPerSample(priv->wpc))
+-		| sf_signed(1);
++		| sf_channels(channels)
++		| sf_bits(8 * WavpackGetBytesPerSample(priv->wpc))
++		| sf_signed(WavpackGetBytesPerSample(priv->wpc) > 1);
+ 	channel_mask = WavpackGetChannelMask(priv->wpc);
+ 	channel_map_init_waveex(sf_get_channels(ip_data->sf), channel_mask, ip_data->channel_map);
+ 	return 0;
+diff --git a/mpris.c b/mpris.c
+index 80422a1..9082715 100644
+--- a/mpris.c
++++ b/mpris.c
+@@ -26,6 +26,7 @@
+ #include "cmus.h"
+ #include "player.h"
+ #include "options.h"
++#include "convert.h"
+ #include "output.h"
+ #include "track_info.h"
+ #include "utils.h"
+@@ -275,7 +276,7 @@ static int mpris_volume(sd_bus *_bus, const char *_path,
+ 		sd_bus_message *reply, void *_userdata,
+ 		sd_bus_error *_ret_error)
+ {
+-	double vol;
++	double vol = 0;
+ 	if (soft_vol) {
+ 		vol = (soft_vol_l + soft_vol_r) / 200.0;
+ 	} else if (volume_max && volume_l >= 0 && volume_r >= 0) {
+@@ -364,6 +365,31 @@ static int mpris_msg_append_sas_dict(sd_bus_message *m, const char *a,
+ 	return 0;
+ }
+ 
++/* the dbus connection closes if invalid data is sent */
++static int mpris_msg_append_utf8_ss_dict(sd_bus_message *m, const char *a,
++		const char *b)
++{
++	char *corrected = xnew(char, u_str_print_size(b));
++	int rc;
++
++	u_to_utf8(corrected, b);
++	rc = mpris_msg_append_ss_dict(m, a, corrected);
++	free(corrected);
++	return rc;
++}
++
++static int mpris_msg_append_utf8_sas_dict(sd_bus_message *m, const char *a,
++		const char *b)
++{
++	char *corrected = xnew(char, u_str_print_size(b));
++	int rc;
++
++	u_to_utf8(corrected, b);
++	rc = mpris_msg_append_sas_dict(m, a, corrected);
++	free(corrected);
++	return rc;
++}
++
+ static int mpris_uri_path_char_ok(unsigned char c)
+ {
+ 	/* RFC 3986 unreserved characters, plus '/' */
+@@ -442,48 +468,32 @@ static int mpris_metadata(sd_bus *_bus, const char *_path,
+ 		dur *= 1000 * 1000;
+ 		CK(mpris_msg_append_sx_dict(reply, "mpris:length", dur));
+ 
+-		//The dbus connection closes if invalid data is sent.
+-		//As a *temporary* fix, ensure all strings are encoded in utf8.
+ 		if (ti->artist) {
+-			char corrected[u_str_print_size(ti->artist)];
+-			u_to_utf8(corrected, ti->artist);
+-			CK(mpris_msg_append_sas_dict(reply,
+-					"xesam:artist", corrected));
++			CK(mpris_msg_append_utf8_sas_dict(reply, "xesam:artist",
++					ti->artist));
+ 		}
+ 		if (ti->title) {
+-			char corrected[u_str_print_size(ti->title)];
+-			u_to_utf8(corrected, ti->title);
+-			CK(mpris_msg_append_ss_dict(reply,
+-					"xesam:title", corrected));
++			CK(mpris_msg_append_utf8_ss_dict(reply, "xesam:title",
++					ti->title));
+ 		} else {
+-			char corrected[u_str_print_size(path_basename(ti->filename))];
+-			u_to_utf8(corrected, path_basename(ti->filename));
+-			CK(mpris_msg_append_ss_dict(reply,
+-				"xesam:title", corrected));
++			CK(mpris_msg_append_utf8_ss_dict(reply, "xesam:title",
++					path_basename(ti->filename)));
+ 		}
+ 		if (ti->album) {
+-			char corrected[u_str_print_size(ti->album)];
+-			u_to_utf8(corrected, ti->album);
+-			CK(mpris_msg_append_ss_dict(reply,
+-					"xesam:album", corrected));
++			CK(mpris_msg_append_utf8_ss_dict(reply, "xesam:album",
++					ti->album));
+ 		}
+ 		if (ti->albumartist) {
+-			char corrected[u_str_print_size(ti->albumartist)];
+-			u_to_utf8(corrected, ti->albumartist);
+-			CK(mpris_msg_append_sas_dict(reply,
+-					"xesam:albumArtist", corrected));
++			CK(mpris_msg_append_utf8_sas_dict(reply, "xesam:albumArtist",
++					ti->albumartist));
+ 		}
+ 		if (ti->genre) {
+-			char corrected[u_str_print_size(ti->genre)];
+-			u_to_utf8(corrected, ti->genre);
+-			CK(mpris_msg_append_sas_dict(reply,
+-					"xesam:genre", corrected));
++			CK(mpris_msg_append_utf8_sas_dict(reply, "xesam:genre",
++					ti->genre));
+ 		}
+ 		if (ti->comment) {
+-			char corrected[u_str_print_size(ti->comment)];
+-			u_to_utf8(corrected, ti->comment);
+-			CK(mpris_msg_append_sas_dict(reply,
+-					"xesam:comment", corrected));
++			CK(mpris_msg_append_utf8_sas_dict(reply, "xesam:comment",
++					ti->comment));
+ 		}
+ 		if (ti->bpm != -1)
+ 			CK(mpris_msg_append_si_dict(reply, "xesam:audioBPM",
+@@ -500,9 +510,13 @@ static int mpris_metadata(sd_bus *_bus, const char *_path,
+ 			free(uri);
+ 			CK(rc);
+ 		}
+-		if (is_http_url(ti->filename))
+-			CK(mpris_msg_append_ss_dict(reply, "cmus:stream_title",
+-						get_stream_title()));
++		if (is_http_url(ti->filename)) {
++			const char *title = get_stream_title();
++			char *utf8 = to_utf8(title ? title : "", icecast_default_charset);
++			int rc = mpris_msg_append_utf8_ss_dict(reply, "cmus:stream_title", utf8);
++			free(utf8);
++			CK(rc);
++		}
+ 	}
+ 
+ 	CK(sd_bus_message_close_container(reply));
+diff --git a/options.c b/options.c
+index 28c67ec..8f0df9c 100644
+--- a/options.c
++++ b/options.c
+@@ -548,16 +548,17 @@ static void get_pl_env_vars(void *data, char *buf, size_t size)
+ 	char *p = buf;
+ 	size_t r = size - 1;
+ 	for (char **x = pl_env_vars; *x; x++) {
++		size_t l = strlen(*x);
++
++		if (l + (x != pl_env_vars) > r)
++			break;
+ 		if (x != pl_env_vars) {
+-			if (!--r)
+-				return; /* overflow */
+ 			*p++ = ',';
++			r--;
+ 		}
+-		size_t l = strlen(*x);
+-		if (!(r -= l))
+-			return; /* overflow */
+-		strcpy(p, *x);
++		memcpy(p, *x, l);
+ 		p += l;
++		r -= l;
+ 	}
+ 	*p = '\0';
+ }
+diff --git a/pl_env.c b/pl_env.c
+index 2e2cd42..aca621f 100644
+--- a/pl_env.c
++++ b/pl_env.c
+@@ -52,6 +52,9 @@ static char *pl_env_norm(char *path)
+ 		*p = *p == '\\' ? '/' : *p;
+ #endif
+ 
++	if (!path[0])
++		return path;
++
+ 	/* canonicalize the path in-place */
+ 	size_t r = 1, w = 1;
+ 	while (path[r]) {
+diff --git a/sf.h b/sf.h
+index 720a683..1eead79 100644
+--- a/sf.h
++++ b/sf.h
+@@ -47,10 +47,34 @@ typedef unsigned int sample_format_t;
+ #define sf_get_channels(sf)	(((sf) & SF_CHANNELS_MASK ) >> SF_CHANNELS_SHIFT)
+ 
+ #define sf_signed(val)		(((val) << SF_SIGNED_SHIFT   ) & SF_SIGNED_MASK)
+-#define sf_rate(val)		(((val) << SF_RATE_SHIFT     ) & SF_RATE_MASK)
+-#define sf_bits(val)		(((val) << SF_BITS_SHIFT     ) & SF_BITS_MASK)
+-#define sf_channels(val)	(((val) << SF_CHANNELS_SHIFT ) & SF_CHANNELS_MASK)
+ #define sf_bigendian(val)	(((val) << SF_BIGENDIAN_SHIFT) & SF_BIGENDIAN_MASK)
++
++/*
++ * Out-of-range rate/bits/channels values return 0 instead of silently wrapping
++ * them, which will make ip_open reject them (input plugins should still check
++ * explicitly, though).
++ */
++
++static inline sample_format_t sf_rate(unsigned long val)
++{
++	if (val > (SF_RATE_MASK >> SF_RATE_SHIFT))
++		return 0;
++	return val << SF_RATE_SHIFT;
++}
++
++static inline sample_format_t sf_bits(unsigned long val)
++{
++	if (val % 8 || val > (SF_BITS_MASK >> SF_BITS_SHIFT))
++		return 0;
++	return val << SF_BITS_SHIFT;
++}
++
++static inline sample_format_t sf_channels(unsigned long val)
++{
++	if (val > (SF_CHANNELS_MASK >> SF_CHANNELS_SHIFT))
++		return 0;
++	return val << SF_CHANNELS_SHIFT;
++}
+ #ifdef WORDS_BIGENDIAN
+ #	define sf_host_endian()	sf_bigendian(1)
+ #else
+diff --git a/track_info.c b/track_info.c
+index 1f7759d..f7a68e0 100644
+--- a/track_info.c
++++ b/track_info.c
+@@ -47,7 +47,7 @@ struct track_info *track_info_new(const char *filename)
+ 	uint64_t uid = atomic_fetch_add_explicit(&cur_uid, 1, memory_order_relaxed);
+ 	BUG_ON(uid == 0);
+ 
+-	struct track_info_priv *priv = xnew(struct track_info_priv, 1);
++	struct track_info_priv *priv = xnew0(struct track_info_priv, 1);
+ 	atomic_init(&priv->ref_count, 1);
+ 
+ 	struct track_info *ti = &priv->ti;
+@@ -87,7 +87,13 @@ void track_info_set_comments(struct track_info *ti, struct keyval *comments) {
+ 
+ 	const char *bitrate_str = keyvals_get_val(comments, "bitrate");
+ 	if (bitrate_str) {
+-		ti->bitrate = strtol(bitrate_str, NULL, 10) * 1000;
++		long kbps = strtol(bitrate_str, NULL, 10);
++		/* the cache stores it as int32_t */
++		if (kbps < 0)
++			kbps = 0;
++		else if (kbps > INT32_MAX / 1000)
++			kbps = INT32_MAX / 1000;
++		ti->bitrate = kbps * 1000;
+ 	}
+ 
+ 	int bpm = comments_get_int(comments, "bpm");
+diff --git a/uchar.c b/uchar.c
+index 1db1f52..5ac860f 100644
+--- a/uchar.c
++++ b/uchar.c
+@@ -146,42 +146,26 @@ size_t u_strlen(const char *str)
+ 
+ size_t u_strlen_safe(const char *str)
+ {
+-	const unsigned char *s = (const unsigned char *)str;
+ 	size_t len = 0;
++	int idx = 0;
+ 
+-	while (*s) {
+-		int l = len_tab[*s];
+-
+-		if (unlikely(l > 1)) {
+-			/* next l - 1 bytes must be 0x10xxxxxx */
+-			int c = 1;
+-			do {
+-				if (len_tab[s[c]] != 0) {
+-					/* invalid sequence */
+-					goto single_char;
+-				}
+-				c++;
+-			} while (c < l);
+-
+-			/* valid sequence */
+-			s += l;
+-			len++;
+-			continue;
+-		}
+-single_char:
+-		/* l is -1, 0 or 1
+-		 * invalid chars counted as single characters */
+-		s++;
++	while (str[idx]) {
++		u_get_char(str, &idx);
+ 		len++;
+ 	}
+ 	return len;
+ }
+ 
++static inline int u_is_control(uchar u)
++{
++	return u < 0x20 || (u >= 0x7f && u <= 0x9f);
++}
++
+ int u_char_width(uchar u)
+ {
+ 	int w;
+ 
+-	if (unlikely(u < 0x20))
++	if (unlikely(u_is_control(u)))
+ 		goto control;
+ 
+ 	if (unlikely(!using_utf8))
+@@ -281,6 +265,11 @@ void u_prev_char_pos(const char *str, int *idx)
+ 			break;
+ 		}
+ 
++		/* must also decode (e.g., not overlong) */
++		c = i;
++		if (u_get_char(str, &c) & U_INVALID_MASK)
++			break;
++
+ 		/* ok */
+ 		*idx = i;
+ 		return;
+@@ -319,6 +308,9 @@ uchar u_get_char(const char *str, int *idx)
+ 			goto invalid;
+ 		u = (u << 6) | (ch & 0x3f);
+ 	}
++	/* overlong or out of range */
++	if (unlikely(u < min_val[len - 1] || u > max_val[len - 1]))
++		goto invalid;
+ 	*idx += len;
+ 	return u;
+ invalid:
+@@ -367,7 +359,7 @@ void u_set_char(char *str, size_t *idx, uchar uch)
+ {
+ 	int i = *idx;
+ 
+-	if (unlikely(uch <= 0x0000001fU))
++	if (unlikely(u_is_control(uch)))
+ 		goto invalid;
+ 
+ 	if (uch <= 0x0000007fU) {
+@@ -470,7 +462,7 @@ int u_print_size(uchar uch)
+ {
+ 	/* control characters and invalid unicode are printed as <XX>
+ 	 * (must match u_set_char) */
+-	if ((uch <= 0x0000001fU && uch != 0) || uch > 0x0010ffffU)
++	if ((u_is_control(uch) && uch != 0) || uch > 0x0010ffffU)
+ 		return 4;
+ 	return u_char_size(uch);
+ }
+@@ -596,7 +588,8 @@ static uchar get_base_from_composed(uchar ch)
+ 	return ch;
+ }
+ 
+-static inline int do_u_strncase_equal(const char *a, const char *b, size_t len, int only_base_chars)
++static inline int do_u_strncase_equal(const char *a, const char *b, size_t len,
++		int only_base_chars, size_t *b_len)
+ {
+ 	int ai = 0, bi = 0;
+ 	size_t i;
+@@ -616,20 +609,28 @@ static inline int do_u_strncase_equal(const char *a, const char *b, size_t len,
+ 			return 0;
+ 	}
+ 
++	if (b_len)
++		*b_len = bi;
+ 	return 1;
+ }
+ 
+ int u_strncase_equal(const char *a, const char *b, size_t len)
+ {
+-	return do_u_strncase_equal(a, b, len, 0);
++	return do_u_strncase_equal(a, b, len, 0, NULL);
+ }
+ 
+ int u_strncase_equal_base(const char *a, const char *b, size_t len)
+ {
+-	return do_u_strncase_equal(a, b, len, 1);
++	return do_u_strncase_equal(a, b, len, 1, NULL);
+ }
+ 
+-static inline char *do_u_strcasestr(const char *haystack, const char *needle, int only_base_chars)
++int u_strncase_equal_base_len(const char *a, const char *b, size_t len, size_t *b_len)
++{
++	return do_u_strncase_equal(a, b, len, 1, b_len);
++}
++
++static inline char *do_u_strcasestr(const char *haystack, const char *needle,
++		int only_base_chars, size_t *match_len)
+ {
+ 	/* strlen is faster and works here */
+ 	int haystack_len = strlen(haystack);
+@@ -640,7 +641,7 @@ static inline char *do_u_strcasestr(const char *haystack, const char *needle, in
+ 
+ 		if (haystack_len < needle_len)
+ 			return NULL;
+-		if (do_u_strncase_equal(needle, haystack, needle_len, only_base_chars))
++		if (do_u_strncase_equal(needle, haystack, needle_len, only_base_chars, match_len))
+ 			return (char *)haystack;
+ 
+ 		/* skip one char */
+@@ -653,12 +654,17 @@ static inline char *do_u_strcasestr(const char *haystack, const char *needle, in
+ 
+ char *u_strcasestr(const char *haystack, const char *needle)
+ {
+-	return do_u_strcasestr(haystack, needle, 0);
++	return do_u_strcasestr(haystack, needle, 0, NULL);
+ }
+ 
+ char *u_strcasestr_base(const char *haystack, const char *needle)
+ {
+-	return do_u_strcasestr(haystack, needle, 1);
++	return do_u_strcasestr(haystack, needle, 1, NULL);
++}
++
++char *u_strcasestr_base_len(const char *haystack, const char *needle, size_t *match_len)
++{
++	return do_u_strcasestr(haystack, needle, 1, match_len);
+ }
+ 
+ char *u_strcasestr_filename(const char *haystack, const char *needle)
+diff --git a/uchar.h b/uchar.h
+index aadacc4..7e7e683 100644
+--- a/uchar.h
++++ b/uchar.h
+@@ -42,6 +42,16 @@ static inline int u_is_unicode(uchar uch)
+ 	return uch <= 0x0010ffffU;
+ }
+ 
++/*
++ * @uch  potential unicode character
++ *
++ * Returns 1 if @uch is an ASCII digit (i.e., isdigit), 0 otherwise
++ */
++static inline int u_is_digit(uchar u)
++{
++	return u >= '0' && u <= '9';
++}
++
+ /*
+  * Returns size of @uch in bytes
+  */
+@@ -239,6 +249,12 @@ int u_strncase_equal(const char *str1, const char *str2, size_t len);
+  */
+ int u_strncase_equal_base(const char *str1, const char *str2, size_t len);
+ 
++/*
++ * Like u_strncase_equal_base(), but on a match also stores the number of
++ * bytes of @str2 that were compared in @str2_len.
++ */
++int u_strncase_equal_base_len(const char *str1, const char *str2, size_t len, size_t *str2_len);
++
+ /*
+  * @haystack  valid, normalized, null-terminated UTF-8 string
+  * @needle    valid, normalized, null-terminated UTF-8 string
+@@ -256,6 +272,12 @@ char *u_strcasestr(const char *haystack, const char *needle);
+  */
+ char *u_strcasestr_base(const char *haystack, const char *needle);
+ 
++/*
++ * Like u_strcasestr_base(), but also stores the length in bytes of the
++ * matched part of @haystack in @match_len.
++ */
++char *u_strcasestr_base_len(const char *haystack, const char *needle, size_t *match_len);
++
+ /*
+  * @haystack  null-terminated string in local encoding
+  * @needle    valid, normalized, null-terminated UTF-8 string
+diff --git a/utils.h b/utils.h
+index ff58a1c..edf55bf 100644
+--- a/utils.h
++++ b/utils.h
+@@ -26,6 +26,7 @@
+ #include "compiler.h"
+ #include "debug.h"
+ 
++#include <limits.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/types.h>
+@@ -84,6 +85,15 @@ static inline unsigned long abs_delta(unsigned long a, unsigned long b)
+ 	return a > b ? a - b : b - a;
+ }
+ 
++static inline int clamp_to_int(double val)
++{
++	if (val >= INT_MAX)
++		return INT_MAX;
++	if (val > INT_MIN)
++		return val;
++	return INT_MIN;
++}
++
+ static inline int clamp(int val, int minval, int maxval)
+ {
+ 	if (val < minval)
+@@ -261,7 +271,7 @@ static inline uint32_t read_le32(const char *buf)
+ {
+ 	const unsigned char *b = (const unsigned char *)buf;
+ 
+-	return b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24);
++	return b[0] | (b[1] << 8) | (b[2] << 16) | ((uint32_t)b[3] << 24);
+ }
+ 
+ static inline uint32_t read_le24(const char *buf)
+@@ -352,4 +362,41 @@ static inline ssize_t strscpy(char *dst, const char *src, size_t size)
+ 	return -1;
+ }
+ 
++struct byte_reader {
++	const char *p;
++	size_t len;
++};
++
++static inline const char *br_take(struct byte_reader *r, size_t n)
++{
++	const char *p = r->p;
++
++	if (n > r->len)
++		return NULL;
++	r->p += n;
++	r->len -= n;
++	return p;
++}
++
++static inline int br_sub(struct byte_reader *r, size_t n, struct byte_reader *sub)
++{
++	const char *p = br_take(r, n);
++
++	if (!p)
++		return 0;
++	sub->p = p;
++	sub->len = n;
++	return 1;
++}
++
++static inline int br_le32(struct byte_reader *r, uint32_t *v)
++{
++	const char *p = br_take(r, 4);
++
++	if (!p)
++		return 0;
++	*v = read_le32(p);
++	return 1;
++}
++
+ #endif
+diff --git a/xmalloc.h b/xmalloc.h
+index 3da5556..f8bc1a5 100644
+--- a/xmalloc.h
++++ b/xmalloc.h
+@@ -24,14 +24,22 @@
+ #include "config/xmalloc.h"
+ #endif
+ 
++#include <stdint.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
+ void malloc_fail(void) CMUS_NORETURN;
+ 
+-#define xnew(type, n)		(type *)xmalloc(sizeof(type) * (n))
+-#define xnew0(type, n)		(type *)xmalloc0(sizeof(type) * (n))
+-#define xrenew(type, mem, n)	(type *)xrealloc(mem, sizeof(type) * (n))
++#define xnew(type, n)		(type *)xmalloc(xmul_size(sizeof(type), (n)))
++#define xnew0(type, n)		(type *)xmalloc0(xmul_size(sizeof(type), (n)))
++#define xrenew(type, mem, n)	(type *)xrealloc(mem, xmul_size(sizeof(type), (n)))
++
++static inline size_t xmul_size(size_t a, size_t b)
++{
++	if (unlikely(b && a > SIZE_MAX / b))
++		malloc_fail();
++	return a * b;
++}
+ 
+ static inline void * CMUS_MALLOC xmalloc(size_t size)
+ {

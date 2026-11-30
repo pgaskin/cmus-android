@@ -1,7 +1,7 @@
-From a356c79db3418efa713fd6029d81500992ede29d Mon Sep 17 00:00:00 2001
+From 3010ce66b968d4495ac30465e7146dddc088b5d7 Mon Sep 17 00:00:00 2001
 From: "Claude Opus 4.8" <noreply@anthropic.com>
 Date: Sun, 19 Jul 2026 20:36:45 -0400
-Subject: [PATCH 08/10] drop the run/shell/status_display_program commands
+Subject: [PATCH 09/11] drop the run/shell/status_display_program commands
  under CONFIG_ANDROID
 
 These are the only spawn() callers. The app runs no external processes, so
@@ -10,7 +10,7 @@ status_display_program option + its invocations); spawn.c is left pristine
 for the upstream Makefile but the app build no longer compiles it.
 
 diff --git a/command_mode.c b/command_mode.c
-index 6da843c2..29d044f9 100644
+index 6da843c..29d044f 100644
 --- a/command_mode.c
 +++ b/command_mode.c
 @@ -999,6 +999,8 @@ static int add_ti(void *data, struct track_info *ti)
@@ -51,7 +51,7 @@ index 6da843c2..29d044f9 100644
  	{ "shuffle",               cmd_reshuffle,        0, 0,  NULL,                 0, CMD_HIDDEN },
  	{ "source",                cmd_source,           1, 1,  expand_files,         0, CMD_UNSAFE },
 diff --git a/options.c b/options.c
-index aba07a5a..3109592c 100644
+index f023d98..4351b70 100644
 --- a/options.c
 +++ b/options.c
 @@ -59,7 +59,9 @@
@@ -80,7 +80,7 @@ index aba07a5a..3109592c 100644
  
  static void get_tree_width_percent(void *data, char *buf, size_t size)
  {
-@@ -1689,7 +1693,9 @@ static const struct {
+@@ -1690,7 +1694,9 @@ static const struct {
  	DT(follow)
  	DT(softvol)
  	DN(softvol_state)
@@ -91,7 +91,7 @@ index aba07a5a..3109592c 100644
  	DT(skip_track_info)
  	DT(ignore_duplicates)
 diff --git a/ui_curses.c b/ui_curses.c
-index 115b9166..89fbc00b 100644
+index 115b916..89fbc00 100644
 --- a/ui_curses.c
 +++ b/ui_curses.c
 @@ -1794,6 +1794,8 @@ static void clear_error(void)
